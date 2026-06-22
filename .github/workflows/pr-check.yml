@@ -1,0 +1,200 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# PR Checks
+#
+# Runs on every pull-request targeting `main`.
+# Does NOT push any images or touch Azure resources.
+#
+# Jobs:
+#   docker-build    — validates the Dockerfile builds cleanly (BuildKit cache)
+#   container-scan  — Trivy CVE scan on the built image (blocks on CRITICAL/HIGH)
+#   tf-validate     — terraform fmt + validate on all three root configs
+#   k8s-validate    — kustomize dry-run for dev and prod overlays
+#
+# These jobs run in parallel; all must pass before the PR can be merged
+# (configure branch protection rules: Settings → Branches → main).
+# ══════════════════════════════════════════════════════════════════════════════
+
+name: "PR Checks"
+
+on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "app/**"
+      - "k8s/**"
+      - "terraform/**"
+      - ".github/workflows/**"
+
+# Cancel superseded runs for the same PR to save runner minutes.
+concurrency:
+  group: "pr-${{ github.event.pull_request.number }}"
+  cancel-in-progress: true
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 1 — Docker build (validation only, no push)
+# ══════════════════════════════════════════════════════════════════════════════
+jobs:
+  docker-build:
+    name: "Docker — build (no push)"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (cache-only, no registry push)
+        uses: docker/build-push-action@v5
+        with:
+          context:    app/
+          file:       app/Dockerfile
+          push:       false
+          load:       true
+          tags:       "contpoc-app:pr-${{ github.event.pull_request.number }}"
+          # GitHub Actions cache — speeds up repeated PR builds significantly
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+      - name: Verify image was built
+        run: docker image inspect "contpoc-app:pr-${{ github.event.pull_request.number }}"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 2 — Container security scan (Trivy)
+# ══════════════════════════════════════════════════════════════════════════════
+  container-scan:
+    name: "Container — Trivy CVE scan"
+    runs-on: ubuntu-latest
+    needs: docker-build    # scan the image produced by Job 1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Rebuild the image locally so Trivy can inspect it.
+      # Uses the GHA cache populated by Job 1 — very fast.
+      - name: Build image for scanning
+        uses: docker/build-push-action@v5
+        with:
+          context: app/
+          file:    app/Dockerfile
+          push:    false
+          load:    true
+          tags:    "contpoc-app:scan"
+          cache-from: type=gha
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref:      "contpoc-app:scan"
+          format:         "table"
+          exit-code:      "1"          # fail the job on findings
+          ignore-unfixed: true         # skip CVEs with no fix yet
+          vuln-type:      "os,library"
+          severity:       "CRITICAL,HIGH"
+
+      # Always generate a SARIF report for GitHub Security tab,
+      # regardless of whether the scan passes or fails.
+      - name: Generate SARIF report
+        if: always()
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "contpoc-app:scan"
+          format:    "sarif"
+          output:    "trivy-results.sarif"
+
+      - name: Upload SARIF to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 3 — Terraform format + validate
+# ══════════════════════════════════════════════════════════════════════════════
+  tf-validate:
+    name: "Terraform — fmt + validate"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.7"
+
+      # fmt -check exits 1 if any file would be reformatted.
+      - name: Check formatting (all configs)
+        run: terraform fmt -check -recursive terraform/
+
+      # Init with -backend=false so no Azure credentials are needed in PR checks.
+      - name: Validate — shared
+        run: |
+          terraform -chdir=terraform/envs/shared init -backend=false -input=false
+          terraform -chdir=terraform/envs/shared validate
+
+      - name: Validate — dev
+        run: |
+          terraform -chdir=terraform/envs/dev init -backend=false -input=false
+          terraform -chdir=terraform/envs/dev validate
+
+      - name: Validate — prod
+        run: |
+          terraform -chdir=terraform/envs/prod init -backend=false -input=false
+          terraform -chdir=terraform/envs/prod validate
+
+      - name: Validate — module: network
+        run: |
+          terraform -chdir=terraform/modules/network init -backend=false -input=false
+          terraform -chdir=terraform/modules/network validate
+
+      - name: Validate — module: acr
+        run: |
+          terraform -chdir=terraform/modules/acr init -backend=false -input=false
+          terraform -chdir=terraform/modules/acr validate
+
+      - name: Validate — module: aks
+        run: |
+          terraform -chdir=terraform/modules/aks init -backend=false -input=false
+          terraform -chdir=terraform/modules/aks validate
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 4 — Kustomize dry-run
+# ══════════════════════════════════════════════════════════════════════════════
+  k8s-validate:
+    name: "Kubernetes — kustomize dry-run"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v3
+
+      # `kubectl kustomize` renders the final YAML without applying it.
+      # PLACEHOLDER_ACR is a syntactically-valid image reference; Kubernetes
+      # does not validate registry hostnames at manifest-build time.
+      - name: Dry-run — base
+        run: kubectl kustomize k8s/base
+
+      - name: Dry-run — dev overlay
+        run: kubectl kustomize k8s/overlays/dev
+
+      - name: Dry-run — prod overlay
+        run: kubectl kustomize k8s/overlays/prod
+
+      # Confirm the manifests are valid YAML by piping into kubectl --dry-run
+      - name: Validate manifests against API schema (dry-run=client)
+        run: |
+          kubectl kustomize k8s/overlays/dev  | kubectl apply --dry-run=client -f -
+          kubectl kustomize k8s/overlays/prod | kubectl apply --dry-run=client -f -

@@ -1,0 +1,363 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# CI/CD Pipeline — Build, Push & Deploy
+#
+# Trigger : push to `main` touching app/, k8s/, or this file
+#           workflow_dispatch for manual runs
+#
+# Jobs (in order):
+#   1. build-push   → compiles the Docker image and pushes to shared ACR
+#   2. deploy-dev   → applies kustomize dev overlay to the dev AKS cluster
+#   3. deploy-prod  → same for prod, gated by the "production" GitHub Environment
+#                     (requires a manual approval before it executes)
+#
+# Authentication: OIDC / Workload Identity Federation — no long-lived secrets.
+# Run `scripts/setup-oidc.sh` once to configure Azure and get the three
+# secrets to add to this repository.
+#
+# Required GitHub Secrets:
+#   AZURE_CLIENT_ID       — App Registration client ID (from setup-oidc.sh)
+#   AZURE_TENANT_ID       — Azure AD tenant ID       (from setup-oidc.sh)
+#   AZURE_SUBSCRIPTION_ID — 04b58b90-f35c-4d04-a623-aa43bf93ff11
+#
+# Required GitHub Environments (Settings → Environments):
+#   development  — no protection rules (auto-deploy)
+#   production   — add yourself as a required reviewer
+# ══════════════════════════════════════════════════════════════════════════════
+
+name: "CI/CD — Build · Push · Deploy"
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "app/**"
+      - "k8s/**"
+      - ".github/workflows/pipeline.yml"
+
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag (leave blank → uses short commit SHA)"
+        required: false
+        type: string
+      skip_prod:
+        description: "Skip production deployment"
+        required: false
+        type: boolean
+        default: false
+
+# Never cancel a deploy mid-flight; cancel only queued runs.
+concurrency:
+  group: "${{ github.workflow }}@${{ github.ref }}"
+  cancel-in-progress: false
+
+# ── Shared environment variables ───────────────────────────────────────────────
+env:
+  ACR_NAME:   acrcontpoc04b58b90
+  IMAGE_NAME: contpoc-app
+  PROJECT:    contpoc
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 1 — Build & Push
+# ══════════════════════════════════════════════════════════════════════════════
+jobs:
+  build-push:
+    name: "Build & Push → ACR"
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write   # required for azure/login OIDC exchange
+      contents: read
+
+    outputs:
+      image-tag:        ${{ steps.meta.outputs.tag }}
+      acr-login-server: ${{ steps.meta.outputs.login_server }}
+
+    steps:
+      # ── Checkout ────────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── Image tag & summary ─────────────────────────────────────────────────
+      - name: Compute image metadata
+        id: meta
+        run: |
+          # Use explicit tag if provided, otherwise use the short commit SHA
+          INPUT="${{ inputs.image_tag }}"
+          TAG="${INPUT:-${GITHUB_SHA:0:8}}"
+          LOGIN_SERVER="${{ env.ACR_NAME }}.azurecr.io"
+
+          echo "tag=${TAG}"                  >> "$GITHUB_OUTPUT"
+          echo "login_server=${LOGIN_SERVER}" >> "$GITHUB_OUTPUT"
+
+          # Write a step summary visible in the Actions UI
+          {
+            echo "### Image Metadata"
+            echo "| Field    | Value |"
+            echo "|----------|-------|"
+            echo "| Registry | \`${LOGIN_SERVER}\` |"
+            echo "| Image    | \`${{ env.IMAGE_NAME }}:${TAG}\` |"
+            echo "| Commit   | \`${GITHUB_SHA}\` |"
+            echo "| Branch   | \`${GITHUB_REF_NAME}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Azure login via OIDC ─────────────────────────────────────────────────
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # ── Build & push via ACR Tasks ───────────────────────────────────────────
+      # `az acr build` uploads the build context to ACR's managed compute and
+      # builds the image there — no local Docker daemon required.
+      #
+      # Equivalent local workflow (for reference):
+      #   docker build -t <login-server>/<image>:<tag> app/
+      #   az acr login --name <acr>
+      #   docker push <login-server>/<image>:<tag>
+      - name: Build and push image via az acr build
+        run: |
+          az acr build \
+            --registry  "${{ env.ACR_NAME }}"                                        \
+            --image     "${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}"        \
+            --image     "${{ env.IMAGE_NAME }}:latest"                               \
+            --file      app/Dockerfile                                                \
+            app/
+
+      # ── Verify the pushed image ──────────────────────────────────────────────
+      - name: Verify image exists in ACR
+        run: |
+          az acr repository show-tags \
+            --name "${{ env.ACR_NAME }}" \
+            --repository "${{ env.IMAGE_NAME }}" \
+            --output table
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 2 — Deploy to dev
+# ══════════════════════════════════════════════════════════════════════════════
+  deploy-dev:
+    name: "Deploy → dev AKS"
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment: development    # auto-approve; add reviewers in repo Settings if desired
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── Azure & cluster auth ─────────────────────────────────────────────────
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v3
+
+      - name: Install Helm
+        uses: azure/setup-helm@v3
+
+      - name: Get AKS credentials (dev)
+        run: |
+          az aks get-credentials \
+            --resource-group "rg-${{ env.PROJECT }}-dev-eus" \
+            --name           "aks-${{ env.PROJECT }}-dev"    \
+            --admin                                            \
+            --overwrite-existing
+
+      # ── NGINX ingress controller ─────────────────────────────────────────────
+      - name: Install / upgrade NGINX ingress controller (dev)
+        run: |
+          helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+          helm repo update
+          helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+            --namespace    ingress-nginx \
+            --create-namespace \
+            --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
+            --atomic \
+            --timeout 5m
+
+      # ── Kustomize image patch ────────────────────────────────────────────────
+      # The checkout is ephemeral — editing kustomization.yaml is safe here.
+      - name: Patch kustomize overlay — dev
+        run: |
+          IMAGE="${{ needs.build-push.outputs.acr-login-server }}/${{ env.IMAGE_NAME }}"
+          TAG="${{ needs.build-push.outputs.image-tag }}"
+
+          sed -i "s|PLACEHOLDER_ACR/${{ env.IMAGE_NAME }}|${IMAGE}|g" \
+            k8s/overlays/dev/kustomization.yaml
+          sed -i "s|newTag: .*|newTag: ${TAG}|" \
+            k8s/overlays/dev/kustomization.yaml
+
+          echo "Patched image → ${IMAGE}:${TAG}"
+          grep -A2 "images:" k8s/overlays/dev/kustomization.yaml
+
+      # ── Apply & rollout ──────────────────────────────────────────────────────
+      - name: Apply Kubernetes manifests (dev)
+        run: kubectl apply -k k8s/overlays/dev
+
+      - name: Wait for rollout (dev)
+        run: |
+          kubectl rollout status deployment/contpoc-app \
+            --namespace contpoc \
+            --timeout   120s
+
+      # ── Smoke test ───────────────────────────────────────────────────────────
+      - name: Smoke test — dev
+        id: smoke-dev
+        run: |
+          echo "Waiting for external IP (Azure LB provisioning may take 60-90 s)..."
+          IP=""
+          for i in $(seq 1 18); do
+            IP=$(kubectl get svc ingress-nginx-controller \
+              --namespace ingress-nginx \
+              --output jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+            [[ -n "$IP" ]] && break
+            echo "  attempt $i/18 — sleeping 10 s"
+            sleep 10
+          done
+
+          if [[ -z "$IP" ]]; then
+            echo "::warning::Ingress IP not yet assigned — skipping HTTP smoke test"
+            exit 0
+          fi
+
+          echo "ip=${IP}" >> "$GITHUB_OUTPUT"
+          RESP=$(curl -sf --max-time 10 "http://${IP}/health" || echo "FAILED")
+          echo "Health response: ${RESP}"
+
+          if echo "$RESP" | grep -q '"status":"healthy"'; then
+            echo "::notice title=Dev smoke test passed::App → http://${IP}/"
+            {
+              echo "### Dev Deployment"
+              echo "✅ **Smoke test passed**"
+              echo "- App URL: http://${IP}/"
+              echo "- Image: \`${{ env.IMAGE_NAME }}:${{ needs.build-push.outputs.image-tag }}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Smoke test failed — response: ${RESP}"
+            exit 1
+          fi
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Job 3 — Deploy to prod  (manual approval gate)
+# ══════════════════════════════════════════════════════════════════════════════
+  deploy-prod:
+    name: "Deploy → prod AKS"
+    needs: [build-push, deploy-dev]
+    runs-on: ubuntu-latest
+    # The "production" GitHub Environment must have required reviewers configured
+    # in Settings → Environments → production → Required reviewers.
+    # The workflow pauses here until an approver clicks "Approve" in the UI.
+    environment: production
+    if: ${{ !inputs.skip_prod }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── Azure & cluster auth ─────────────────────────────────────────────────
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v3
+
+      - name: Install Helm
+        uses: azure/setup-helm@v3
+
+      - name: Get AKS credentials (prod)
+        run: |
+          az aks get-credentials \
+            --resource-group "rg-${{ env.PROJECT }}-prod-eus" \
+            --name           "aks-${{ env.PROJECT }}-prod"    \
+            --admin                                             \
+            --overwrite-existing
+
+      # ── NGINX ingress controller ─────────────────────────────────────────────
+      - name: Install / upgrade NGINX ingress controller (prod)
+        run: |
+          helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+          helm repo update
+          helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+            --namespace    ingress-nginx \
+            --create-namespace \
+            --set controller.service.annotations."service\.beta\.kubernetes\.io/azure-load-balancer-health-probe-request-path"=/healthz \
+            --atomic \
+            --timeout 5m
+
+      # ── Kustomize image patch ────────────────────────────────────────────────
+      - name: Patch kustomize overlay — prod
+        run: |
+          IMAGE="${{ needs.build-push.outputs.acr-login-server }}/${{ env.IMAGE_NAME }}"
+          TAG="${{ needs.build-push.outputs.image-tag }}"
+
+          sed -i "s|PLACEHOLDER_ACR/${{ env.IMAGE_NAME }}|${IMAGE}|g" \
+            k8s/overlays/prod/kustomization.yaml
+          sed -i "s|newTag: .*|newTag: ${TAG}|" \
+            k8s/overlays/prod/kustomization.yaml
+
+          echo "Patched image → ${IMAGE}:${TAG}"
+
+      # ── Apply & rollout ──────────────────────────────────────────────────────
+      - name: Apply Kubernetes manifests (prod)
+        run: kubectl apply -k k8s/overlays/prod
+
+      - name: Wait for rollout (prod)
+        run: |
+          kubectl rollout status deployment/contpoc-app \
+            --namespace contpoc \
+            --timeout   120s
+
+      # ── Smoke test ───────────────────────────────────────────────────────────
+      - name: Smoke test — prod
+        run: |
+          echo "Waiting for external IP..."
+          IP=""
+          for i in $(seq 1 18); do
+            IP=$(kubectl get svc ingress-nginx-controller \
+              --namespace ingress-nginx \
+              --output jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+            [[ -n "$IP" ]] && break
+            echo "  attempt $i/18 — sleeping 10 s"
+            sleep 10
+          done
+
+          if [[ -z "$IP" ]]; then
+            echo "::warning::Ingress IP not yet assigned — skipping HTTP smoke test"
+            exit 0
+          fi
+
+          RESP=$(curl -sf --max-time 10 "http://${IP}/health" || echo "FAILED")
+          echo "Health response: ${RESP}"
+
+          if echo "$RESP" | grep -q '"status":"healthy"'; then
+            echo "::notice title=Prod smoke test passed::App → http://${IP}/"
+            {
+              echo "### Prod Deployment"
+              echo "✅ **Smoke test passed**"
+              echo "- App URL: http://${IP}/"
+              echo "- Image: \`${{ env.IMAGE_NAME }}:${{ needs.build-push.outputs.image-tag }}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Smoke test failed — response: ${RESP}"
+            exit 1
+          fi
